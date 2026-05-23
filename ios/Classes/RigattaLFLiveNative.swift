@@ -65,9 +65,10 @@ public final class RigattaLFLiveNative: NSObject, LFLiveSessionDelegate, Flutter
     private var activeStreamUrl: String?
     private var lastStreamBitrate = 0
     private var orientationObserver: NSObjectProtocol?
-    /// Current RTMP encode aspect (portrait vs landscape); used to detect in-place encoder swap.
+    /// Current RTMP encode aspect; republish when portrait ↔ landscape (HLS copy needs clean publish).
     private var lastStreamEncodeLandscape: Bool?
-    private var aspectSwapWorkItem: DispatchWorkItem?
+    private var layoutRepublishWorkItem: DispatchWorkItem?
+    private var isRtmpLayoutRepublish = false
 
     private override init() {
         super.init()
@@ -126,7 +127,7 @@ public final class RigattaLFLiveNative: NSObject, LFLiveSessionDelegate, Flutter
     }
 
     public func dispose() {
-        aspectSwapWorkItem?.cancel()
+        layoutRepublishWorkItem?.cancel()
         stopDeviceOrientationMonitoring()
         stopStreaming()
         session?.running = false
@@ -259,7 +260,7 @@ public final class RigattaLFLiveNative: NSObject, LFLiveSessionDelegate, Flutter
         )
     }
 
-    /// Match encode size to device orientation; swap encoder in-place when aspect changes during live.
+    /// Match encode size to device orientation; republish RTMP when aspect changes during live.
     private func applyCaptureLayoutForDevice() {
         guard let videoConfig = videoConfiguration else { return }
 
@@ -316,22 +317,22 @@ public final class RigattaLFLiveNative: NSObject, LFLiveSessionDelegate, Flutter
            let previousStreamLandscape,
            previousStreamLandscape != encodeLandscape
         {
-            scheduleSeamlessAspectSwap()
+            scheduleRtmpRepublishForAspectChange()
         } else if isStreaming {
             lastStreamEncodeLandscape = encodeLandscape
         }
     }
 
-    private func scheduleSeamlessAspectSwap() {
-        aspectSwapWorkItem?.cancel()
+    private func scheduleRtmpRepublishForAspectChange() {
+        layoutRepublishWorkItem?.cancel()
         let work = DispatchWorkItem { [weak self] in
-            self?.seamlessAspectSwap()
+            self?.republishRtmpForAspectChange()
         }
-        aspectSwapWorkItem = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25, execute: work)
+        layoutRepublishWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.2, execute: work)
     }
 
-    private func clearPendingVideoFrames(on session: LFLiveSession) {
+    private func clearRtmpSendBuffer(on session: LFLiveSession) {
         guard let socket = session.value(forKey: "socket") as? NSObject else { return }
         if let buffer = socket.value(forKey: "buffer") as? NSObject,
            buffer.responds(to: Selector(("removeAllObject")))
@@ -339,19 +340,28 @@ public final class RigattaLFLiveNative: NSObject, LFLiveSessionDelegate, Flutter
             buffer.perform(Selector(("removeAllObject")))
         }
         socket.setValue(false, forKey: "sendVideoHead")
+        socket.setValue(false, forKey: "sendAudioHead")
     }
 
-    /// New VideoToolbox session + AVC sequence header; RTMP socket stays up (no onMetaData mid-stream).
-    private func seamlessAspectSwap() {
-        guard isStreaming, let session, let videoConfig = videoConfiguration else { return }
+    /// Clean RTMP publish with new dimensions (required for go2rtc/restreamer codec copy).
+    private func republishRtmpForAspectChange() {
+        guard isStreaming, !isRtmpLayoutRepublish, let session, let url = activeStreamUrl,
+              let videoConfig = videoConfiguration
+        else { return }
 
-        applyStreamBitrates(bitrate: lastStreamBitrate, to: videoConfig)
-        clearPendingVideoFrames(on: session)
+        isRtmpLayoutRepublish = true
+        clearRtmpSendBuffer(on: session)
+        session.stopLive()
         session.setValue(nil, forKey: "videoEncoder")
+        applyStreamBitrates(bitrate: lastStreamBitrate, to: videoConfig)
         lastStreamEncodeLandscape = isPreviewLandscape
 
+        let stream = LFLiveStreamInfo()
+        stream.url = url
+        session.startLive(stream)
+
         NSLog(
-            "[RIGATTA-LF-NATIVE] seamless aspect swap → %.0fx%.0f (%@, RTMP connected)",
+            "[RIGATTA-LF-NATIVE] republish RTMP → %.0fx%.0f (%@)",
             videoConfig.videoSize.width,
             videoConfig.videoSize.height,
             isPreviewLandscape ? "landscape" : "portrait"
@@ -428,7 +438,7 @@ public final class RigattaLFLiveNative: NSObject, LFLiveSessionDelegate, Flutter
         isStreaming = false
         activeStreamUrl = nil
         lastStreamEncodeLandscape = nil
-        aspectSwapWorkItem?.cancel()
+        layoutRepublishWorkItem?.cancel()
         NSLog("[RIGATTA-LF-NATIVE] stopStreaming")
         emit(["event": "rtmp_stopped", "errorDescription": "rtmp stopped"])
     }
@@ -463,12 +473,17 @@ public final class RigattaLFLiveNative: NSObject, LFLiveSessionDelegate, Flutter
         case .pending:
             emitStatus(code: "NetConnection.Connect.Pending", level: "status", description: "")
         case .start:
+            isRtmpLayoutRepublish = false
             emitStatus(code: "NetStream.Publish.Start", level: "status", description: "")
             emit(["event": "rtmp_connected", "errorDescription": ""])
         case .stop:
+            if isRtmpLayoutRepublish {
+                break
+            }
             isStreaming = false
             emit(["event": "rtmp_stopped", "errorDescription": "rtmp stopped"])
         case .error:
+            isRtmpLayoutRepublish = false
             isStreaming = false
             emitStatus(code: "NetConnection.Connect.Failed", level: "error", description: "LFLive state error")
             emit(["event": "rtmp_stream_error", "errorDescription": "LFLive state error"])
