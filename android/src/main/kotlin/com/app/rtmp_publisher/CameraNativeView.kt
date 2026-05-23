@@ -212,6 +212,11 @@ class CameraNativeView(
         }
     }
 
+    private fun resolveStreamBitrate(requested: Int?, profile: CamcorderProfile): Int {
+        if (requested != null && requested > 0) return requested
+        return maxOf(profile.videoBitRate, 2_500_000)
+    }
+
     fun startVideoRecording(filePath: String?, result: MethodChannel.Result) {
         if (filePath == null) {
             result.error("fileExists", "Must specify a filePath.", null)
@@ -234,7 +239,7 @@ class CameraNativeView(
             )*/
 
         if (!rtmpCamera.isStreaming()) {
-            if (prepareEncoder(lastStreamBitrate ?: streamingSize.videoBitRate)) {
+            if (prepareEncoder(resolveStreamBitrate(lastStreamBitrate, streamingSize))) {
                 rtmpCamera.startRecord(filePath)
             }
         } else {
@@ -252,11 +257,13 @@ class CameraNativeView(
 
         try {
             lastStreamUrl = url
-            lastStreamBitrate = bitrate
+            lastStreamBitrate = bitrate?.takeIf { it > 0 }
             if (!rtmpCamera.isStreaming) {
                 val streamingSize =
                     CameraUtils.getBestAvailableCamcorderProfileForResolutionPreset(cameraName, preset)
-                val prepared = rtmpCamera.isRecording || prepareEncoder(bitrate ?: streamingSize.videoBitRate)
+                val prepared = rtmpCamera.isRecording || prepareEncoder(
+                    resolveStreamBitrate(bitrate, streamingSize)
+                )
                 if (prepared) {
                     rtmpCamera.startStream(url)
                 } else {
@@ -379,7 +386,7 @@ class CameraNativeView(
                 if (!isSurfaceCreated) return@runOnUiThread
                 val profile =
                     CameraUtils.getBestAvailableCamcorderProfileForResolutionPreset(cameraName, preset)
-                if (!prepareEncoder(bitrate ?: profile.videoBitRate)) {
+                if (!prepareEncoder(resolveStreamBitrate(bitrate, profile))) {
                     Log.e("CameraNativeView", "setStreamOrientation prepare failed")
                     return@runOnUiThread
                 }
@@ -409,7 +416,7 @@ class CameraNativeView(
                 }
                 val profile =
                     CameraUtils.getBestAvailableCamcorderProfileForResolutionPreset(cameraName, preset)
-                prepareEncoder(profile.videoBitRate)
+                prepareEncoder(resolveStreamBitrate(null, profile))
                 startPreviewInternal(targetCamera)
             } catch (e: CameraAccessException) {
                 activity?.runOnUiThread { dartMessenger?.send(DartMessenger.EventType.ERROR, "CameraAccessException") }
