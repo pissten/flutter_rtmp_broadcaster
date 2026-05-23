@@ -42,8 +42,6 @@ class CameraNativeView(
     private var isSurfaceCreated = false
     private var fps = 0
     private var isLandscapeMode = false
-    /** Encode aspect at stream start; mid-stream rotation does not restart RTMP. */
-    private var lockedStreamLandscape: Boolean? = null
     private var lastStreamUrl: String? = null
     private var lastStreamBitrate: Int? = null
 
@@ -260,7 +258,6 @@ class CameraNativeView(
                 val prepared = rtmpCamera.isRecording || prepareEncoder(bitrate ?: streamingSize.videoBitRate)
                 if (prepared) {
                     rtmpCamera.startStream(url)
-                    lockedStreamLandscape = isLandscapeMode
                 } else {
                     result.error("videoStreamingFailed", "Error preparing stream, This device cant do it", null)
                     return
@@ -341,7 +338,6 @@ class CameraNativeView(
             }
             lastStreamUrl = null
             lastStreamBitrate = null
-            lockedStreamLandscape = null
             result.success(null)
         } catch (e: CameraAccessException) {
             result.error("stopVideoStreamingFailed", e.message, null)
@@ -367,13 +363,6 @@ class CameraNativeView(
             if (landscape == isLandscapeMode) return@runOnUiThread
             Log.d("CameraNativeView", "setStreamOrientation landscape=$landscape")
             isLandscapeMode = landscape
-            if (rtmpCamera.isStreaming && lockedStreamLandscape != null) {
-                Log.d(
-                    "CameraNativeView",
-                    "stream encode locked to landscape=$lockedStreamLandscape (no RTMP restart)"
-                )
-                return@runOnUiThread
-            }
             val wasStreaming = rtmpCamera.isStreaming
             val url = lastStreamUrl
             val bitrate = lastStreamBitrate
