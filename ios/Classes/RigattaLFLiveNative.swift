@@ -65,10 +65,8 @@ public final class RigattaLFLiveNative: NSObject, LFLiveSessionDelegate, Flutter
     private var activeStreamUrl: String?
     private var lastStreamBitrate = 0
     private var orientationObserver: NSObjectProtocol?
-    /// Last encode aspect applied (portrait vs landscape). Used to detect RTMP republish need.
+    /// Last encode aspect applied (portrait vs landscape). Used to detect encoder swap need.
     private var lastAppliedEncodeLandscape: Bool?
-    /// Suppress rtmp_stopped while reconnecting after orientation/size change.
-    private var isRtmpLayoutRestart = false
 
     private override init() {
         super.init()
@@ -259,7 +257,7 @@ public final class RigattaLFLiveNative: NSObject, LFLiveSessionDelegate, Flutter
         )
     }
 
-    /// Hot-swap orientation + encode size; re-publish RTMP when aspect changes during live.
+    /// Hot-swap orientation + encode size; seamless encoder swap when aspect changes during live.
     private func applyCaptureLayoutForDevice() {
         guard let videoConfig = videoConfiguration else { return }
 
@@ -316,7 +314,7 @@ public final class RigattaLFLiveNative: NSObject, LFLiveSessionDelegate, Flutter
            let previousEncodeLandscape,
            previousEncodeLandscape != isPreviewLandscape
         {
-            restartRtmpForLayoutChange()
+            seamlessEncoderSwapForLayoutChange()
         }
     }
 
@@ -341,24 +339,23 @@ public final class RigattaLFLiveNative: NSObject, LFLiveSessionDelegate, Flutter
         videoConfig.videoMinBitRate = UInt(max(120_000, min(Int(minBps), Int(startBps) - 50_000)))
     }
 
-    /// RTMP metadata + VideoToolbox session are fixed at connect — recreate on 720×1280 ↔ 1280×720.
-    private func restartRtmpForLayoutChange() {
-        guard isStreaming, !isRtmpLayoutRestart, let session, let url = activeStreamUrl,
-              let videoConfig = videoConfiguration
-        else { return }
-
-        isRtmpLayoutRestart = true
-        session.stopLive()
-        session.setValue(nil, forKey: "videoEncoder")
+    /// Keep RTMP socket connected; swap VideoToolbox encoder + new AVC sequence header.
+    private func seamlessEncoderSwapForLayoutChange() {
+        guard isStreaming, let session, let videoConfig = videoConfiguration else { return }
 
         applyStreamBitrates(bitrate: lastStreamBitrate, to: videoConfig)
+        session.setValue(nil, forKey: "videoEncoder")
 
-        let stream = LFLiveStreamInfo()
-        stream.url = url
-        session.startLive(stream)
+        if let socket = session.value(forKey: "socket") as? NSObject {
+            socket.setValue(false, forKey: "sendVideoHead")
+            let metaSelector = Selector(("sendMetaData"))
+            if socket.responds(to: metaSelector) {
+                socket.perform(metaSelector)
+            }
+        }
 
         NSLog(
-            "[RIGATTA-LF-NATIVE] restart RTMP for layout → %.0fx%.0f (%@)",
+            "[RIGATTA-LF-NATIVE] seamless encoder swap → %.0fx%.0f (%@, RTMP stays connected)",
             videoConfig.videoSize.width,
             videoConfig.videoSize.height,
             isPreviewLandscape ? "landscape" : "portrait"
@@ -445,17 +442,12 @@ public final class RigattaLFLiveNative: NSObject, LFLiveSessionDelegate, Flutter
         case .pending:
             emitStatus(code: "NetConnection.Connect.Pending", level: "status", description: "")
         case .start:
-            isRtmpLayoutRestart = false
             emitStatus(code: "NetStream.Publish.Start", level: "status", description: "")
             emit(["event": "rtmp_connected", "errorDescription": ""])
         case .stop:
-            if isRtmpLayoutRestart {
-                break
-            }
             isStreaming = false
             emit(["event": "rtmp_stopped", "errorDescription": "rtmp stopped"])
         case .error:
-            isRtmpLayoutRestart = false
             isStreaming = false
             emitStatus(code: "NetConnection.Connect.Failed", level: "error", description: "LFLive state error")
             emit(["event": "rtmp_stream_error", "errorDescription": "LFLive state error"])
