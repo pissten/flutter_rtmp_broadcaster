@@ -60,7 +60,7 @@ public final class RigattaLFLiveNative: NSObject, LFLiveSessionDelegate, Flutter
     private var isStreaming = false
     private var enableAudio = true
     private var useBackCamera = true
-    /// Preview rotation only — RTMP encode stays portrait 720×1280 (stable).
+    /// Device is landscape — preview + encode use 1280×720 without session rebuild.
     private var isPreviewLandscape = false
     private var activeStreamUrl: String?
     private var lastStreamBitrate = 0
@@ -109,13 +109,17 @@ public final class RigattaLFLiveNative: NSObject, LFLiveSessionDelegate, Flutter
         isPreviewLandscape = false
         startDeviceOrientationMonitoring()
         rebuildCaptureSession(resumeStreaming: false)
-        applyLivePreviewOrientation(previewOutputOrientation())
+        applyCaptureLayoutForDevice()
     }
 
     @objc(updateStreamOrientation:)
     public func updateStreamOrientation(_ landscape: Bool) {
+        guard landscape != isPreviewLandscape else {
+            applyCaptureLayoutForDevice()
+            return
+        }
         isPreviewLandscape = landscape
-        applyLivePreviewOrientation(previewOutputOrientation())
+        applyCaptureLayoutForDevice()
     }
 
     public func dispose() {
@@ -157,15 +161,11 @@ public final class RigattaLFLiveNative: NSObject, LFLiveSessionDelegate, Flutter
         guard device != .unknown, device != .faceUp, device != .faceDown else { return }
         let landscape = device == .landscapeLeft || device == .landscapeRight
         guard landscape != isPreviewLandscape else {
-            applyLivePreviewOrientation(previewOutputOrientation())
+            applyCaptureLayoutForDevice()
             return
         }
         isPreviewLandscape = landscape
-        NSLog(
-            "[RIGATTA-LF-NATIVE] preview orientation → %@ (stream continues, no rebuild)",
-            landscape ? "landscape" : "portrait"
-        )
-        applyLivePreviewOrientation(previewOutputOrientation())
+        applyCaptureLayoutForDevice()
     }
 
     private func rebuildCaptureSession(resumeStreaming: Bool) {
@@ -240,40 +240,71 @@ public final class RigattaLFLiveNative: NSObject, LFLiveSessionDelegate, Flutter
         return .portrait
     }
 
-    private func previewOutputOrientation() -> UIInterfaceOrientation {
+    /// LFLive/GPUImage inverts landscape vs interface (see LFVideoCapture statusBarChanged).
+    private func resolvedLfliveOrientation() -> UIInterfaceOrientation {
         let device = UIDevice.current.orientation
-        switch device {
-        case .landscapeLeft:
-            return .landscapeLeft
-        case .landscapeRight:
-            return .landscapeRight
-        case .portraitUpsideDown:
-            return .portraitUpsideDown
-        case .portrait:
-            return .portrait
-        default:
-            if isPreviewLandscape {
-                return currentInterfaceOrientation()
-            }
-            return .portrait
+        if device != .unknown, device != .faceUp, device != .faceDown {
+            return RigattaLFLiveVideoAdaptive.lfliveOutputOrientation(
+                deviceOrientation: device,
+                landscapeEncode: isPreviewLandscape
+            )
         }
+        return RigattaLFLiveVideoAdaptive.lfliveOutputOrientation(
+            interfaceOrientation: currentInterfaceOrientation(),
+            landscapeEncode: isPreviewLandscape
+        )
     }
 
-    private func applyLivePreviewOrientation(_ orientation: UIInterfaceOrientation) {
-        videoConfiguration?.outputImageOrientation = orientation
+    /// Hot-swap orientation + encode size — no stopStreaming / session rebuild.
+    private func applyCaptureLayoutForDevice() {
+        guard let videoConfig = videoConfiguration else { return }
+
+        let orientation = resolvedLfliveOrientation()
+        let encodeSize = RigattaLFLiveVideoAdaptive.encodeSize(
+            for: videoConfig.sessionPreset,
+            landscape: isPreviewLandscape
+        )
+
+        videoConfig.outputImageOrientation = orientation
+        videoConfig.videoSize = encodeSize
+
         guard let session else { return }
+
+        if let streamInfo = session.value(forKey: "streamInfo") as? NSObject,
+           streamInfo.responds(to: Selector(("setVideoConfiguration:")))
+        {
+            streamInfo.setValue(videoConfig, forKey: "videoConfiguration")
+        }
+
         guard let capture = session.value(forKey: "videoCaptureSource") as? NSObject else {
             refreshPreviewLayout()
             return
         }
+
         if let camera = capture.value(forKey: "videoCamera") as? NSObject {
             camera.setValue(orientation.rawValue, forKey: "outputImageOrientation")
         }
+
         let reloadSelector = Selector(("reloadFilter"))
         if capture.responds(to: reloadSelector) {
             capture.perform(reloadSelector)
         }
-        refreshPreviewLayout()
+
+        let setPreView = Selector(("setPreView:"))
+        if let previewContainer, capture.responds(to: setPreView) {
+            capture.perform(setPreView, with: previewContainer)
+        } else {
+            refreshPreviewLayout()
+        }
+
+        NSLog(
+            "[RIGATTA-LF-NATIVE] capture layout → %@ size=%.0fx%.0f orientation=%ld stream=%@",
+            isPreviewLandscape ? "landscape" : "portrait",
+            encodeSize.width,
+            encodeSize.height,
+            orientation.rawValue,
+            isStreaming ? "live" : "idle"
+        )
     }
 
     // MARK: Streaming

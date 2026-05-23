@@ -83,10 +83,12 @@ class LFLiveIosCameraPreview extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return const UiKitView(
-      viewType: 'rigatta-lflive-preview',
-      layoutDirection: TextDirection.ltr,
-      creationParamsCodec: StandardMessageCodec(),
+    return const SizedBox.expand(
+      child: UiKitView(
+        viewType: 'rigatta-lflive-preview',
+        layoutDirection: TextDirection.ltr,
+        creationParamsCodec: StandardMessageCodec(),
+      ),
     );
   }
 }
