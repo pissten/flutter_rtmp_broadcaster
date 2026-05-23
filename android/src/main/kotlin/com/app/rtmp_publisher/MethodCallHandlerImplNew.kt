@@ -220,6 +220,16 @@ class MethodCallHandlerImplNew(
                 }
             }
 
+            "setStreamOrientation" -> {
+                try {
+                    val landscape = call.argument<Boolean>("landscape") ?: false
+                    getCameraView()?.setStreamOrientation(landscape)
+                    result.success(null)
+                } catch (e: Exception) {
+                    handleException(e, result)
+                }
+            }
+
             "dispose" -> {
                 Log.i("Stuff", "dispose")
                 // Native camera view handles the view lifecircle by themselves

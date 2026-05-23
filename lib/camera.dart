@@ -176,24 +176,22 @@ class CameraPreview extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     if (controller.value.isInitialized!) {
-      Widget childView;
       if (Platform.isAndroid) {
-        childView = AndroidView(
+        // Native OpenGL preview handles orientation; avoid Flutter RotatedBox.
+        return AndroidView(
           viewType: 'hybrid-view-type',
           creationParamsCodec: const StandardMessageCodec(),
         );
-      } else {
-        childView = Texture(textureId: controller._textureId!);
       }
 
+      final childView = Texture(textureId: controller._textureId!);
       if (controller.value.previewSize!.width <
           controller.value.previewSize!.height) {
         return RotatedBox(
             quarterTurns: controller.value.previewQuarterTurns!,
             child: childView);
-      } else {
-        return childView;
       }
+      return childView;
     } else {
       return Container();
     }
@@ -1017,6 +1015,21 @@ class CameraController extends ValueNotifier<CameraValue> {
       await _channel.invokeMethod<void>(
         'setZoomLevel',
         <String, dynamic>{'zoom': zoom},
+      );
+    } on PlatformException catch (e) {
+      throw CameraException(e.code, e.message);
+    }
+  }
+
+  /// Reconfigure capture/stream for portrait vs landscape (Android native preview).
+  Future<void> setStreamOrientation({required bool landscape}) async {
+    if (!value.isInitialized! || _isDisposed) {
+      return;
+    }
+    try {
+      await _channel.invokeMethod<void>(
+        'setStreamOrientation',
+        <String, dynamic>{'landscape': landscape},
       );
     } on PlatformException catch (e) {
       throw CameraException(e.code, e.message);

@@ -34,7 +34,8 @@ class LFLiveIosCameraController {
 
   Future<void> startVideoStreaming(
     String url, {
-    int bitrate = 1024 * 1024,
+    /// 0 = native adaptive bitrate for detected resolution tier.
+    int bitrate = 0,
   }) async {
     await _channel.invokeMethod<void>('startLFLiveStreaming', <String, dynamic>{
       'url': url,
@@ -64,6 +65,15 @@ class LFLiveIosCameraController {
     await _channel.invokeMethod<void>('setLFLiveZoom', <String, dynamic>{
       'zoom': zoom,
     });
+  }
+
+  /// Switch capture/preview/stream between portrait and landscape (device rotation).
+  Future<void> setStreamOrientation({required bool landscape}) async {
+    if (!_initialized) return;
+    await _channel.invokeMethod<void>(
+      'setLFLiveStreamOrientation',
+      <String, dynamic>{'landscape': landscape},
+    );
   }
 }
 

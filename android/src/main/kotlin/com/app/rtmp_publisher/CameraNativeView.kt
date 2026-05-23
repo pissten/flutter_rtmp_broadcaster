@@ -8,6 +8,7 @@ import android.hardware.camera2.CameraAccessException
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraManager
 import android.hardware.camera2.CameraMetadata
+import android.media.CamcorderProfile
 import android.util.Log
 import android.view.MotionEvent
 import android.view.ScaleGestureDetector
@@ -40,6 +41,9 @@ class CameraNativeView(
 
     private var isSurfaceCreated = false
     private var fps = 0
+    private var isLandscapeMode = false
+    private var lastStreamUrl: String? = null
+    private var lastStreamBitrate: Int? = null
 
     // Zoom state — back camera only
     private var currentZoom = 1.0f
@@ -229,12 +233,7 @@ class CameraNativeView(
             )*/
 
         if (!rtmpCamera.isStreaming()) {
-            if (rtmpCamera.prepareAudio() && rtmpCamera.prepareVideo(
-                    streamingSize.videoFrameWidth,
-                    streamingSize.videoFrameHeight,
-                    streamingSize.videoBitRate
-                )
-            ) {
+            if (prepareEncoder(bitrate ?: streamingSize.videoBitRate)) {
                 rtmpCamera.startRecord(filePath)
             }
         } else {
@@ -251,15 +250,13 @@ class CameraNativeView(
         }
 
         try {
+            lastStreamUrl = url
+            lastStreamBitrate = bitrate
             if (!rtmpCamera.isStreaming) {
-                val streamingSize = CameraUtils.getBestAvailableCamcorderProfileForResolutionPreset(cameraName, preset)
-                if (rtmpCamera.isRecording || rtmpCamera.prepareAudio() && rtmpCamera.prepareVideo(
-                        streamingSize.videoFrameWidth,
-                        streamingSize.videoFrameHeight,
-                        bitrate ?: streamingSize.videoBitRate
-                    )
-                ) {
-                    // ready to start streaming
+                val streamingSize =
+                    CameraUtils.getBestAvailableCamcorderProfileForResolutionPreset(cameraName, preset)
+                val prepared = rtmpCamera.isRecording || prepareEncoder(bitrate ?: streamingSize.videoBitRate)
+                if (prepared) {
                     rtmpCamera.startStream(url)
                 } else {
                     result.error("videoStreamingFailed", "Error preparing stream, This device cant do it", null)
@@ -339,6 +336,8 @@ class CameraNativeView(
             rtmpCamera.apply {
                 if (isStreaming) stopStream()
             }
+            lastStreamUrl = null
+            lastStreamBitrate = null
             result.success(null)
         } catch (e: CameraAccessException) {
             result.error("stopVideoStreamingFailed", e.message, null)
@@ -359,6 +358,34 @@ class CameraNativeView(
         // TODO: Implement start preview with image stream
     }
 
+    fun setStreamOrientation(landscape: Boolean) {
+        activity?.runOnUiThread {
+            if (landscape == isLandscapeMode) return@runOnUiThread
+            Log.d("CameraNativeView", "setStreamOrientation landscape=$landscape")
+            isLandscapeMode = landscape
+            val wasStreaming = rtmpCamera.isStreaming
+            val url = lastStreamUrl
+            val bitrate = lastStreamBitrate
+            try {
+                if (rtmpCamera.isOnPreview) rtmpCamera.stopPreview()
+                if (wasStreaming) rtmpCamera.stopStream()
+                if (!isSurfaceCreated) return@runOnUiThread
+                val profile =
+                    CameraUtils.getBestAvailableCamcorderProfileForResolutionPreset(cameraName, preset)
+                if (!prepareEncoder(bitrate ?: profile.videoBitRate)) {
+                    Log.e("CameraNativeView", "setStreamOrientation prepare failed")
+                    return@runOnUiThread
+                }
+                startPreviewInternal(cameraName)
+                if (wasStreaming && url != null) {
+                    rtmpCamera.startStream(url)
+                }
+            } catch (e: Exception) {
+                Log.e("CameraNativeView", "setStreamOrientation error: ${e.message}")
+            }
+        }
+    }
+
     fun startPreview(cameraNameArg: String? = null) {
         val targetCamera = if (cameraNameArg.isNullOrEmpty()) {
             cameraName
@@ -366,22 +393,64 @@ class CameraNativeView(
             cameraNameArg
         }
         cameraName = targetCamera
-        val previewSize = CameraUtils.computeBestPreviewSize(cameraName, preset)
 
-        Log.d("CameraNativeView", "startPreview: $preset")
+        Log.d("CameraNativeView", "startPreview: $preset landscape=$isLandscapeMode")
         if (isSurfaceCreated) {
             try {
                 if (rtmpCamera.isOnPreview) {
                     rtmpCamera.stopPreview()
                 }
-
-                rtmpCamera.startPreview(if (isFrontFacing(targetCamera)) FRONT else BACK, previewSize.width, previewSize.height)
+                val profile =
+                    CameraUtils.getBestAvailableCamcorderProfileForResolutionPreset(cameraName, preset)
+                prepareEncoder(profile.videoBitRate)
+                startPreviewInternal(targetCamera)
             } catch (e: CameraAccessException) {
-//                close()
                 activity?.runOnUiThread { dartMessenger?.send(DartMessenger.EventType.ERROR, "CameraAccessException") }
                 return
             }
         }
+    }
+
+    private fun startPreviewInternal(targetCamera: String) {
+        val profile = CameraUtils.getBestAvailableCamcorderProfileForResolutionPreset(cameraName, preset)
+        val (width, height) = encodeSizeForOrientation(isLandscapeMode, profile)
+        val rotation = streamRotationDegrees()
+        rtmpCamera.startPreview(
+            if (isFrontFacing(targetCamera)) FRONT else BACK,
+            width,
+            height,
+            rotation
+        )
+        Log.d(
+            "CameraNativeView",
+            "preview ${width}x$height rotation=$rotation landscape=$isLandscapeMode"
+        )
+    }
+
+    private fun prepareEncoder(bitrate: Int): Boolean {
+        val profile = CameraUtils.getBestAvailableCamcorderProfileForResolutionPreset(cameraName, preset)
+        val (width, height) = encodeSizeForOrientation(isLandscapeMode, profile)
+        val rotation = streamRotationDegrees()
+        val audioOk = if (enableAudio) rtmpCamera.prepareAudio() else true
+        return audioOk && rtmpCamera.prepareVideo(width, height, 30, bitrate, 2, rotation)
+    }
+
+    private fun encodeSizeForOrientation(
+        landscape: Boolean,
+        profile: CamcorderProfile
+    ): Pair<Int, Int> {
+        val w = profile.videoFrameWidth
+        val h = profile.videoFrameHeight
+        return if (landscape) {
+            Pair(maxOf(w, h), minOf(w, h))
+        } else {
+            Pair(minOf(w, h), maxOf(w, h))
+        }
+    }
+
+    /** Pedro: 0 = landscape stream, 90 = portrait stream (typical back camera). */
+    private fun streamRotationDegrees(): Int {
+        return if (isLandscapeMode) 0 else 90
     }
 
     fun getStreamStatistics(result: MethodChannel.Result) {

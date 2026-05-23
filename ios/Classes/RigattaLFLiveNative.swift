@@ -58,6 +58,11 @@ public final class RigattaLFLiveNative: NSObject, LFLiveSessionDelegate, Flutter
     private weak var previewContainer: UIView?
     private var eventSink: FlutterEventSink?
     private var isStreaming = false
+    private var enableAudio = true
+    private var useBackCamera = true
+    private var isLandscape = false
+    private var activeStreamUrl: String?
+    private var lastStreamBitrate = 0
 
     private override init() {
         super.init()
@@ -97,26 +102,66 @@ public final class RigattaLFLiveNative: NSObject, LFLiveSessionDelegate, Flutter
 
     @objc(initializeWithEnableAudio:useBackCamera:)
     public func initialize(enableAudio: Bool, useBackCamera: Bool) {
-        dispose()
+        self.enableAudio = enableAudio
+        self.useBackCamera = useBackCamera
+        isLandscape = RigattaLFLiveVideoAdaptive.isLandscapeOrientation(
+            currentInterfaceOrientation()
+        )
+        rebuildCaptureSession(resumeStreaming: false)
+    }
+
+    @objc(updateStreamOrientation:)
+    public func updateStreamOrientation(_ landscape: Bool) {
+        guard landscape != isLandscape else { return }
+        isLandscape = landscape
+        let resume = isStreaming
+        NSLog(
+            "[RIGATTA-LF-NATIVE] orientation → %@ (resumeStream=%@)",
+            landscape ? "landscape" : "portrait",
+            resume ? "yes" : "no"
+        )
+        rebuildCaptureSession(resumeStreaming: resume)
+    }
+
+    public func dispose() {
+        stopStreaming()
+        session?.running = false
+        session?.delegate = nil
+        session?.preView = nil
+        session = nil
+        videoConfiguration = nil
+        isStreaming = false
+        activeStreamUrl = nil
+        lastStreamBitrate = 0
+        NSLog("[RIGATTA-LF-NATIVE] dispose")
+    }
+
+    private func rebuildCaptureSession(resumeStreaming: Bool) {
+        let streamUrl = activeStreamUrl
+        let streamBitrate = lastStreamBitrate
+        stopStreaming()
+
+        session?.running = false
+        session?.delegate = nil
+        session?.preView = nil
+        session = nil
+        videoConfiguration = nil
 
         guard let audioConfig = LFLiveAudioConfiguration.defaultConfiguration(for: .high) else {
             NSLog("[RIGATTA-LF-NATIVE] audio configuration failed")
             return
         }
-        guard let videoConfig = LFLiveVideoConfiguration.defaultConfiguration(
-            for: .high3,
-            outputImageOrientation: .portrait
+
+        let outputOrientation = isLandscape ? currentInterfaceOrientation() : UIInterfaceOrientation.portrait
+        guard let videoConfig = RigattaLFLiveVideoAdaptive.makeConfiguration(
+            useBackCamera: useBackCamera,
+            landscape: isLandscape,
+            outputOrientation: outputOrientation
         ) else {
             NSLog("[RIGATTA-LF-NATIVE] video configuration failed")
             return
         }
-        videoConfig.videoFrameRate = 30
-        videoConfig.videoMaxKeyframeInterval = 30
-        videoConfig.videoBitRate = 1_500_000
-        videoConfig.videoMaxBitRate = 2_000_000
-        videoConfig.videoMinBitRate = 800_000
 
-        // Two-arg init = LFLiveCaptureDefaultMask (internal camera + mic), same as demo app.
         guard let liveSession = LFLiveSession(
             audioConfiguration: audioConfig,
             videoConfiguration: videoConfig
@@ -129,7 +174,8 @@ public final class RigattaLFLiveNative: NSObject, LFLiveSessionDelegate, Flutter
         liveSession.adaptiveBitrate = false
         liveSession.reconnectCount = 0
         liveSession.reconnectInterval = 1
-        liveSession.captureDevicePosition = useBackCamera ? .back : .front
+        liveSession.captureDevicePosition =
+            useBackCamera ? AVCaptureDevice.Position.back : AVCaptureDevice.Position.front
         liveSession.muted = !enableAudio
         liveSession.beautyFace = false
 
@@ -141,22 +187,27 @@ public final class RigattaLFLiveNative: NSObject, LFLiveSessionDelegate, Flutter
 
         liveSession.running = true
         NSLog(
-            "[RIGATTA-LF-NATIVE] initialize capture=internal quality=high3 size=%.0fx%.0f preset=%@ beauty=off audio=\(enableAudio) camera=\(useBackCamera ? "back" : "front")",
+            "[RIGATTA-LF-NATIVE] capture %@ adaptive=%@ size=%.0fx%.0f avPreset=%@ audio=\(enableAudio) camera=\(useBackCamera ? "back" : "front")",
+            isLandscape ? "landscape" : "portrait",
+            RigattaLFLiveVideoAdaptive.tierLabel(for: videoConfig.sessionPreset),
             videoConfig.videoSize.width,
             videoConfig.videoSize.height,
             videoConfig.avSessionPreset ?? "?"
         )
+
+        if resumeStreaming, let streamUrl {
+            startStreaming(url: streamUrl, bitrate: streamBitrate)
+        }
     }
 
-    public func dispose() {
-        stopStreaming()
-        session?.running = false
-        session?.delegate = nil
-        session?.preView = nil
-        session = nil
-        videoConfiguration = nil
-        isStreaming = false
-        NSLog("[RIGATTA-LF-NATIVE] dispose")
+    private func currentInterfaceOrientation() -> UIInterfaceOrientation {
+        if let scene = UIApplication.shared.connectedScenes
+            .compactMap({ $0 as? UIWindowScene })
+            .first(where: { $0.activationState == .foregroundActive })
+        {
+            return scene.interfaceOrientation
+        }
+        return .portrait
     }
 
     // MARK: Streaming
@@ -171,8 +222,11 @@ public final class RigattaLFLiveNative: NSObject, LFLiveSessionDelegate, Flutter
             stopStreaming()
         }
 
-        let requestedCeiling = bitrate > 0 ? bitrate : 1_500_000
-        let ceilingBps = UInt(min(requestedCeiling, 2_000_000))
+        let tierCeiling = videoConfiguration.map {
+            RigattaLFLiveVideoAdaptive.defaultStreamCeilingBps(for: $0)
+        } ?? 1_200_000
+        let requestedCeiling = bitrate > 0 ? UInt(bitrate) : tierCeiling
+        let ceilingBps = min(requestedCeiling, max(tierCeiling, UInt(Double(tierCeiling) * 1.15)))
         let startBps = UInt(
             max(
                 200_000,
@@ -194,6 +248,8 @@ public final class RigattaLFLiveNative: NSObject, LFLiveSessionDelegate, Flutter
 
         let stream = LFLiveStreamInfo()
         stream.url = normalizeUrlForLFLive(url)
+        activeStreamUrl = stream.url
+        lastStreamBitrate = bitrate
         session.startLive(stream)
         isStreaming = true
 
@@ -213,16 +269,19 @@ public final class RigattaLFLiveNative: NSObject, LFLiveSessionDelegate, Flutter
         session.stopLive()
         session.running = true
         isStreaming = false
+        activeStreamUrl = nil
         NSLog("[RIGATTA-LF-NATIVE] stopStreaming")
         emit(["event": "rtmp_stopped", "errorDescription": "rtmp stopped"])
     }
 
     public func switchCamera() {
-        guard let session else { return }
-        let next: AVCaptureDevice.Position =
-            session.captureDevicePosition == .back ? .front : .back
-        session.captureDevicePosition = next
-        NSLog("[RIGATTA-LF-NATIVE] switchCamera → \(next == .back ? "back" : "front")")
+        guard session != nil else { return }
+        useBackCamera.toggle()
+        let resume = isStreaming
+        NSLog(
+            "[RIGATTA-LF-NATIVE] switchCamera → \(useBackCamera ? "back" : "front")"
+        )
+        rebuildCaptureSession(resumeStreaming: resume)
     }
 
     public func setZoomLevel(_ zoom: Double) {
