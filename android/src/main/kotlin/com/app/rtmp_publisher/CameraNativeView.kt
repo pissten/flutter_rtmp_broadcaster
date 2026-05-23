@@ -42,6 +42,7 @@ class CameraNativeView(
     private var isSurfaceCreated = false
     private var fps = 0
     private var isLandscapeMode = false
+    private var orientationLockedForStream = false
     private var lastStreamUrl: String? = null
     private var lastStreamBitrate: Int? = null
 
@@ -358,8 +359,14 @@ class CameraNativeView(
         // TODO: Implement start preview with image stream
     }
 
+    fun setStreamOrientationLock(locked: Boolean) {
+        orientationLockedForStream = locked
+        Log.d("CameraNativeView", "setStreamOrientationLock locked=$locked")
+    }
+
     fun setStreamOrientation(landscape: Boolean) {
         activity?.runOnUiThread {
+            if (orientationLockedForStream) return@runOnUiThread
             if (landscape == isLandscapeMode) return@runOnUiThread
             Log.d("CameraNativeView", "setStreamOrientation landscape=$landscape")
             isLandscapeMode = landscape

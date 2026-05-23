@@ -1399,6 +1399,9 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
     } else if ([@"setLFLiveStreamOrientation" isEqualToString:call.method]) {
         [[RigattaLFLiveNative shared] updateStreamOrientation:[call.arguments[@"landscape"] boolValue]];
         result(nil);
+    } else if ([@"setLFLiveStreamOrientationLock" isEqualToString:call.method]) {
+        [[RigattaLFLiveNative shared] setStreamOrientationLocked:[call.arguments[@"locked"] boolValue]];
+        result(nil);
     } else if ([@"initialize" isEqualToString:call.method]) {
         NSString *cameraName = call.arguments[@"cameraName"];
         NSString *resolutionPreset = call.arguments[@"resolutionPreset"];

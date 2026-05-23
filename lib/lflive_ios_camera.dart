@@ -75,6 +75,15 @@ class LFLiveIosCameraController {
       <String, dynamic>{'landscape': landscape},
     );
   }
+
+  /// Prevents native republish when the user rotates the device during live stream.
+  Future<void> setStreamOrientationLock({required bool locked}) async {
+    if (!_initialized) return;
+    await _channel.invokeMethod<void>(
+      'setLFLiveStreamOrientationLock',
+      <String, dynamic>{'locked': locked},
+    );
+  }
 }
 
 /// Native OpenGL preview from LFLive (`session.preView`).

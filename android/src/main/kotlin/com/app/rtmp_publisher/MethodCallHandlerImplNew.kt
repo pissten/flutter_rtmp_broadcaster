@@ -230,6 +230,16 @@ class MethodCallHandlerImplNew(
                 }
             }
 
+            "setStreamOrientationLock" -> {
+                try {
+                    val locked = call.argument<Boolean>("locked") ?: false
+                    getCameraView()?.setStreamOrientationLock(locked)
+                    result.success(null)
+                } catch (e: Exception) {
+                    handleException(e, result)
+                }
+            }
+
             "dispose" -> {
                 Log.i("Stuff", "dispose")
                 // Native camera view handles the view lifecircle by themselves

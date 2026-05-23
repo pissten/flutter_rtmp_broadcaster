@@ -69,6 +69,8 @@ public final class RigattaLFLiveNative: NSObject, LFLiveSessionDelegate, Flutter
     private var lastStreamEncodeLandscape: Bool?
     private var layoutRepublishWorkItem: DispatchWorkItem?
     private var isRtmpLayoutRepublish = false
+    /// When true, ignore device rotation that would republish RTMP (Flutter locks UI orientation).
+    private var lockEncodeAspectDuringStream = false
 
     private override init() {
         super.init()
@@ -118,12 +120,27 @@ public final class RigattaLFLiveNative: NSObject, LFLiveSessionDelegate, Flutter
 
     @objc(updateStreamOrientation:)
     public func updateStreamOrientation(_ landscape: Bool) {
+        if lockEncodeAspectDuringStream,
+           let locked = lastStreamEncodeLandscape,
+           landscape != locked
+        {
+            return
+        }
         guard landscape != isPreviewLandscape else {
             applyCaptureLayoutForDevice()
             return
         }
         isPreviewLandscape = landscape
         applyCaptureLayoutForDevice()
+    }
+
+    @objc(setStreamOrientationLocked:)
+    public func setStreamOrientationLocked(_ locked: Bool) {
+        lockEncodeAspectDuringStream = locked
+        NSLog(
+            "[RIGATTA-LF-NATIVE] stream orientation lock → %@",
+            locked ? "ON (no republish on rotate)" : "OFF"
+        )
     }
 
     public func dispose() {
@@ -162,6 +179,7 @@ public final class RigattaLFLiveNative: NSObject, LFLiveSessionDelegate, Flutter
     }
 
     private func handleDeviceOrientationChanged() {
+        if lockEncodeAspectDuringStream { return }
         let device = UIDevice.current.orientation
         guard device != .unknown, device != .faceUp, device != .faceDown else { return }
         let landscape = device == .landscapeLeft || device == .landscapeRight
@@ -265,7 +283,10 @@ public final class RigattaLFLiveNative: NSObject, LFLiveSessionDelegate, Flutter
         guard let videoConfig = videoConfiguration else { return }
 
         let previousStreamLandscape = lastStreamEncodeLandscape
-        let encodeLandscape = isPreviewLandscape
+        let encodeLandscape =
+            lockEncodeAspectDuringStream
+            ? (lastStreamEncodeLandscape ?? isPreviewLandscape)
+            : isPreviewLandscape
         let orientation = resolvedLfliveOrientation()
         let encodeSize = RigattaLFLiveVideoAdaptive.encodeSize(
             for: videoConfig.sessionPreset,
@@ -314,6 +335,7 @@ public final class RigattaLFLiveNative: NSObject, LFLiveSessionDelegate, Flutter
         )
 
         if isStreaming,
+           !lockEncodeAspectDuringStream,
            let previousStreamLandscape,
            previousStreamLandscape != encodeLandscape
         {

@@ -1036,6 +1036,20 @@ class CameraController extends ValueNotifier<CameraValue> {
     }
   }
 
+  Future<void> setStreamOrientationLock({required bool locked}) async {
+    if (!value.isInitialized! || _isDisposed) {
+      return;
+    }
+    try {
+      await _channel.invokeMethod<void>(
+        'setStreamOrientationLock',
+        <String, dynamic>{'locked': locked},
+      );
+    } on PlatformException catch (e) {
+      throw CameraException(e.code, e.message);
+    }
+  }
+
   /// Switches between front and back camera without disposing the controller.
   ///
   /// This avoids the surface teardown/recreate cycle that can cause
