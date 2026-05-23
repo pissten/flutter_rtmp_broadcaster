@@ -11,8 +11,8 @@
 
 static const NSUInteger defaultSortBufferMaxCount = 5;///< 排序10个内
 static const NSUInteger defaultUpdateInterval = 1;///< 更新频率为1s
-static const NSUInteger defaultCallBackInterval = 10;// RIGATTA_CB (was 5)
-static const NSUInteger defaultSendBufferMaxCount = 600;///< 最大缓冲区为600
+static const NSUInteger defaultCallBackInterval = 5;// RIGATTA_CB
+static const NSUInteger defaultSendBufferMaxCount = 60;///< RIGATTA_BUF ~2s @30fps (was 600 ≈20s latency)
 
 @interface LFStreamingBuffer (){
     dispatch_semaphore_t _lock;
@@ -69,6 +69,9 @@ static const NSUInteger defaultSendBufferMaxCount = 600;///< 最大缓冲区为6
         LFFrame *firstFrame = [self.sortList lfPopFirstObject];
 
         if (firstFrame) [self.list addObject:firstFrame];
+    }
+    if (self.list.count >= self.maxCount) {
+        [self removeExpireFrame];
     }
     dispatch_semaphore_signal(_lock);
 }

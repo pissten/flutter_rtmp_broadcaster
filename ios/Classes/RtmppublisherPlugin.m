@@ -333,6 +333,7 @@ FlutterStreamHandler>
 @property AVAssetWriterInputPixelBufferAdaptor *videoAdaptor;
 - (instancetype)initWithCameraName:(NSString *)cameraName
                   resolutionPreset:(NSString *)resolutionPreset
+                   streamingPreset:(NSString *)streamingPreset
                        enableAudio:(BOOL)enableAudio
                      dispatchQueue:(dispatch_queue_t)dispatchQueue
                              error:(NSError **)error;
@@ -341,7 +342,7 @@ FlutterStreamHandler>
 - (void)stop;
 - (void)startVideoRecordingAtPath:(NSString *)path result:(FlutterResult)result;
 - (void)startVideoStreamingAtUrl:(NSString *)url bitrate:(NSNumber *)bitrate result:(FlutterResult)result;
-- (void)startVideoRecordingAndStreamingAtUrl:(NSString *)url bitrate:(NSNumber *)bitrate filePath:(NSString *) result:(FlutterResult)result;
+- (void)startVideoRecordingAndStreamingAtUrl:(NSString *)url bitrate:(NSNumber *)bitrate filePath:(NSString *)filePath result:(FlutterResult)result;
 - (void)startImageStreamWithMessenger:(NSObject<FlutterBinaryMessenger> *)messenger;
 - (void)stopImageStream;
 - (void)captureToFile:(NSString *)filename result:(FlutterResult)result;
@@ -427,6 +428,7 @@ FourCharCode const videoFormat = kCVPixelFormatType_32BGRA;
     [_motionManager startAccelerometerUpdates];
     
     [self setCaptureSessionPreset:_resolutionPreset];
+    _captureSize = _previewSize;
     return self;
 }
 
@@ -575,10 +577,33 @@ FourCharCode const videoFormat = kCVPixelFormatType_32BGRA;
     }
 }
 
+- (CGSize)rigattaCaptureDimensionsFromDevice {
+    CMFormatDescriptionRef desc = _captureDevice.activeFormat.formatDescription;
+    if (!desc) {
+        return _streamingSize;
+    }
+    CMVideoDimensions dim = CMVideoFormatDescriptionGetDimensions(desc);
+    CGFloat w = (CGFloat)dim.width;
+    CGFloat h = (CGFloat)dim.height;
+    for (AVCaptureConnection *conn in _captureVideoOutput.connections) {
+        if (conn.isVideoOrientationSupported &&
+            conn.videoOrientation == AVCaptureVideoOrientationPortrait &&
+            w > h) {
+            return CGSizeMake(h, w);
+        }
+    }
+    return CGSizeMake(w, h);
+}
+
 - (void)setStreamingSessionPreset:(ResolutionPreset)resolutionPreset {
+    // Encoder size must match AVCapture output — apply session preset, not only _streamingSize.
+    if (_captureSession.isRunning) {
+        [_captureSession beginConfiguration];
+    }
     switch (resolutionPreset) {
         case max:
             if ([_captureSession canSetSessionPreset:AVCaptureSessionPresetHigh]) {
+                _captureSession.sessionPreset = AVCaptureSessionPresetHigh;
                 _streamingSize =
                 CGSizeMake(_captureDevice.activeFormat.highResolutionStillImageDimensions.width,
                            _captureDevice.activeFormat.highResolutionStillImageDimensions.height);
@@ -586,31 +611,37 @@ FourCharCode const videoFormat = kCVPixelFormatType_32BGRA;
             }
         case ultraHigh:
             if ([_captureSession canSetSessionPreset:AVCaptureSessionPreset3840x2160]) {
+                _captureSession.sessionPreset = AVCaptureSessionPreset3840x2160;
                 _streamingSize = CGSizeMake(3840, 2160);
                 break;
             }
         case veryHigh:
             if ([_captureSession canSetSessionPreset:AVCaptureSessionPreset1920x1080]) {
+                _captureSession.sessionPreset = AVCaptureSessionPreset1920x1080;
                 _streamingSize = CGSizeMake(1920, 1080);
                 break;
             }
         case high:
             if ([_captureSession canSetSessionPreset:AVCaptureSessionPreset1280x720]) {
+                _captureSession.sessionPreset = AVCaptureSessionPreset1280x720;
                 _streamingSize = CGSizeMake(1280, 720);
                 break;
             }
         case medium:
             if ([_captureSession canSetSessionPreset:AVCaptureSessionPreset640x480]) {
+                _captureSession.sessionPreset = AVCaptureSessionPreset640x480;
                 _streamingSize = CGSizeMake(640, 480);
                 break;
             }
         case low:
             if ([_captureSession canSetSessionPreset:AVCaptureSessionPreset352x288]) {
+                _captureSession.sessionPreset = AVCaptureSessionPreset352x288;
                 _streamingSize = CGSizeMake(352, 288);
                 break;
             }
         default:
             if ([_captureSession canSetSessionPreset:AVCaptureSessionPresetLow]) {
+                _captureSession.sessionPreset = AVCaptureSessionPresetLow;
                 _streamingSize = CGSizeMake(352, 288);
             } else {
                 NSError *error =
@@ -622,6 +653,9 @@ FourCharCode const videoFormat = kCVPixelFormatType_32BGRA;
                                 }];
                 @throw error;
             }
+    }
+    if (_captureSession.isRunning) {
+        [_captureSession commitConfiguration];
     }
 }
 
@@ -714,7 +748,11 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
         if (output == _captureVideoOutput) {
             static BOOL loggedVideo = NO;
             if (!loggedVideo) {
-                NSLog(@"[RIGATTA] First VIDEO frame sent to rtmpStream");
+                CVPixelBufferRef pb = CMSampleBufferGetImageBuffer(sampleBuffer);
+                size_t pw = pb ? CVPixelBufferGetWidth(pb) : 0;
+                size_t ph = pb ? CVPixelBufferGetHeight(pb) : 0;
+                NSLog(@"[RIGATTA] First VIDEO frame → rtmp %zux%zu unsent=%ld",
+                      pw, ph, (long)[_rtmpStream unsentFrameCount]);
                 loggedVideo = YES;
             }
             RigattaWatchdogTickVideoFrame();
@@ -975,7 +1013,7 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
             RigattaTrace(@"checkpoint 4 FlutterRTMPStreaming created");
         }
         [self setStreamingSessionPreset:presetCapture];
-        CGSize sizeCapture = self->_streamingSize;
+        CGSize sizeCapture = [self rigattaCaptureDimensionsFromDevice];
         if (sizeCapture.width <= 0 || sizeCapture.height <= 0) {
             [self emitErrorWithCode:@"INVALID_STREAM_SIZE"
                         description:[NSString stringWithFormat:@"Invalid streaming size %.0fx%.0f", sizeCapture.width, sizeCapture.height]];
@@ -1275,7 +1313,16 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
     RtmppublisherPlugin *instance = [[RtmppublisherPlugin alloc] initWithRegistry:[registrar textures]
                                                                         messenger:[registrar messenger]];
     [registrar addMethodCallDelegate:instance channel:channel];
-    NSLog(@"RTMP: RtmppublisherPlugin registerWithRegistrar completed");
+
+    FlutterEventChannel *lfliveEvents = [FlutterEventChannel
+        eventChannelWithName:@"plugins.flutter.io/rtmp_publisher/lfliveEvents"
+             binaryMessenger:[registrar messenger]];
+    [lfliveEvents setStreamHandler:[RigattaLFLiveNative shared]];
+
+    [registrar registerViewFactory:[[RigattaLFLivePreviewFactory alloc] init]
+                                withId:@"rigatta-lflive-preview"];
+
+    NSLog(@"RTMP: RtmppublisherPlugin registerWithRegistrar completed (LFLive native preview registered)");
 }
 
 - (instancetype)initWithRegistry:(NSObject<FlutterTextureRegistry> *)registry
@@ -1323,6 +1370,32 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
             }];
         }
         result(reply);
+    } else if ([@"initializeLFLive" isEqualToString:call.method]) {
+        NSNumber *enableAudio = call.arguments[@"enableAudio"];
+        NSNumber *useBackCamera = call.arguments[@"useBackCamera"];
+        [[RigattaLFLiveNative shared] initializeWithEnableAudio:[enableAudio boolValue]
+                                                  useBackCamera:[useBackCamera boolValue]];
+        result(nil);
+    } else if ([@"disposeLFLive" isEqualToString:call.method]) {
+        [[RigattaLFLiveNative shared] dispose];
+        result(nil);
+    } else if ([@"startLFLiveStreaming" isEqualToString:call.method]) {
+        [[RigattaLFLiveNative shared] startStreamingWithUrl:call.arguments[@"url"]
+                                                    bitrate:[call.arguments[@"bitrate"] intValue]];
+        result(nil);
+    } else if ([@"stopLFLiveStreaming" isEqualToString:call.method]) {
+        [[RigattaLFLiveNative shared] stopStreaming];
+        result(nil);
+    } else if ([@"switchLFLiveCamera" isEqualToString:call.method]) {
+        [[RigattaLFLiveNative shared] switchCamera];
+        result(nil);
+    } else if ([@"getLFLiveMinZoom" isEqualToString:call.method]) {
+        result(@([[RigattaLFLiveNative shared] minZoomLevel]));
+    } else if ([@"getLFLiveMaxZoom" isEqualToString:call.method]) {
+        result(@([[RigattaLFLiveNative shared] maxZoomLevel]));
+    } else if ([@"setLFLiveZoom" isEqualToString:call.method]) {
+        [[RigattaLFLiveNative shared] setZoomLevel:[call.arguments[@"zoom"] doubleValue]];
+        result(nil);
     } else if ([@"initialize" isEqualToString:call.method]) {
         NSString *cameraName = call.arguments[@"cameraName"];
         NSString *resolutionPreset = call.arguments[@"resolutionPreset"];
@@ -1343,8 +1416,11 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
             }
             int64_t textureId = [_registry registerTexture:cam];
             _camera = cam;
+            NSObject<FlutterTextureRegistry> *registry = _registry;
             cam.onFrameAvailable = ^{
-                [_registry textureFrameAvailable:textureId];
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    [registry textureFrameAvailable:textureId];
+                });
             };
             FlutterEventChannel *eventChannel = [FlutterEventChannel
                                                  eventChannelWithName:[NSString

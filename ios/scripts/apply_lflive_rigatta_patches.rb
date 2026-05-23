@@ -328,16 +328,42 @@ end
 lflive_stream_buf = File.join(root, 'publish', 'LFStreamingBuffer.m')
 if File.exist?(lflive_stream_buf)
   buf = File.read(lflive_stream_buf)
-  unless buf.include?('RIGATTA_CB')
-    if buf.include?('static const NSUInteger defaultCallBackInterval = 5;')
+  changed = false
+  unless buf.include?('RIGATTA_BUF')
+    if buf.include?('defaultSendBufferMaxCount = 600')
       buf = buf.sub(
-        'static const NSUInteger defaultCallBackInterval = 5;///< 5s计时一次',
-        'static const NSUInteger defaultCallBackInterval = 10;// RIGATTA_CB (was 5)'
+        'static const NSUInteger defaultSendBufferMaxCount = 600;///< 最大缓冲区为600',
+        'static const NSUInteger defaultSendBufferMaxCount = 60;///< RIGATTA_BUF ~2s @30fps (was 600)'
       )
-      write_file(lflive_stream_buf, buf)
-      puts 'Rigatta LFLive: LFStreamingBuffer RIGATTA_CB'
+      changed = true
+      puts 'Rigatta LFLive: LFStreamingBuffer RIGATTA_BUF'
     end
   end
+  if buf.include?('defaultCallBackInterval = 10;// RIGATTA_CB')
+    buf = buf.sub(
+      'static const NSUInteger defaultCallBackInterval = 10;// RIGATTA_CB (was 5)',
+      'static const NSUInteger defaultCallBackInterval = 5;// RIGATTA_CB'
+    )
+    changed = true
+    puts 'Rigatta LFLive: LFStreamingBuffer RIGATTA_CB restore 5'
+  elsif !buf.include?('RIGATTA_CB') && buf.include?('static const NSUInteger defaultCallBackInterval = 5;///< 5s计时一次')
+    buf = buf.sub(
+      'static const NSUInteger defaultCallBackInterval = 5;///< 5s计时一次',
+      'static const NSUInteger defaultCallBackInterval = 5;// RIGATTA_CB'
+    )
+    changed = true
+    puts 'Rigatta LFLive: LFStreamingBuffer RIGATTA_CB'
+  end
+  unless buf.include?('RIGATTA_BUF_TRIM')
+    needle_trim = "if (firstFrame) [self.list addObject:firstFrame];\n    }\n    dispatch_semaphore_signal(_lock);"
+    repl_trim = "if (firstFrame) [self.list addObject:firstFrame];\n    }\n    if (self.list.count >= self.maxCount) {\n        [self removeExpireFrame];\n    }// RIGATTA_BUF_TRIM\n    dispatch_semaphore_signal(_lock);"
+    if buf.include?(needle_trim)
+      buf = buf.sub(needle_trim, repl_trim)
+      changed = true
+      puts 'Rigatta LFLive: LFStreamingBuffer RIGATTA_BUF_TRIM'
+    end
+  end
+  write_file(lflive_stream_buf, buf) if changed
 end
 
 puts 'Rigatta LFLive: patch pass complete'

@@ -14,13 +14,10 @@ public class FlutterRTMPStreaming: NSObject, LFLiveSessionDelegate {
     private var latestDebugInfo: LFLiveDebug?
     private var latestState: LFLiveState = .ready
     private var activePublishUrl: String = ""
-    // One serial queue: preserves delegate submission order and lets us use
-    // CMSampleBuffer PTS for both paths (LFLive default NOW on separate queues
-    // can be non-monotonic vs capture → periodic MSE/player stalls).
-    private let pushMediaQueue = DispatchQueue(label: "rigatta.lflive.pushMedia", qos: .userInitiated)
-    /// Strictly increasing ms per track so LFLive sort + FLV/MSE never see duplicate timestamps (avoids long-run video "slow drift").
-    private var lastVideoPtsMs: UInt64 = 0
-    private var lastAudioPtsMs: UInt64 = 0
+    /// One timeline for A+V from AVCapture (LFLive demo uses the same clock for both tracks).
+    private var ptsOriginMs: UInt64?
+    private var lastStreamPtsMs: UInt64 = 0
+    private var avSkewLogCounter: Int = 0
 
     @objc
     public init(sink: @escaping FlutterEventSink) {
@@ -35,14 +32,10 @@ public class FlutterRTMPStreaming: NSObject, LFLiveSessionDelegate {
         let normalizedUrl = normalizeUrlForLFLive(url)
         activePublishUrl = normalizedUrl
 
-        // CRITICAL: encoder size MUST match the actual capture size, otherwise
-        // VTCompressionSession scales internally and exhausts its bounded pool
-        // (~8 frames) → pushVideo blocks permanently after ~8 frames.
         let effectiveWidth = width > 0 ? width : 480
         let effectiveHeight = height > 0 ? height : 720
-        // Ceiling from Dart; cap uplink for mobile RTMP so downstream TCP (go2rtc/MSE) does not build multi‑minute delay.
         let requestedCeiling = bitrate > 0 ? bitrate : 1_000_000
-        let ceilingBps = UInt(min(requestedCeiling, 768_000))
+        let ceilingBps = UInt(min(requestedCeiling, 1_200_000))
         let startBps = UInt(
             max(
                 200_000,
@@ -56,10 +49,9 @@ public class FlutterRTMPStreaming: NSObject, LFLiveSessionDelegate {
             )
         )
         let videoFps: UInt = 30
-        // ~2 s GOP at 30 fps: fewer IDR bursts than 1 s GOP (less uplink jitter → less viewer buffer growth).
-        let gopFrames: UInt = 60
+        let gopFrames: UInt = 30
         NSLog(
-            "[RIGATTA-LF] open size=\(effectiveWidth)x\(effectiveHeight) start=\(startBps) max=\(ceilingBps) min=\(minBps) adaptive=OFF fps=\(videoFps) gop=\(gopFrames)"
+            "[RIGATTA-LF] open size=\(effectiveWidth)x\(effectiveHeight) start=\(startBps) max=\(ceilingBps) min=\(minBps) adaptive=OFF fps=\(videoFps) gop=\(gopFrames) pts=capture"
         )
 
         let audioConfig = LFLiveAudioConfiguration.defaultConfiguration(for: LFLiveAudioQuality.high)
@@ -67,13 +59,11 @@ public class FlutterRTMPStreaming: NSObject, LFLiveSessionDelegate {
         videoConfig.videoSize = CGSize(width: effectiveWidth, height: effectiveHeight)
         videoConfig.videoBitRate = startBps
         videoConfig.videoMaxBitRate = ceilingBps
-        // LFLive adaptive steps down toward min; keep min clearly below start so +50k / −100k can move.
         let adaptiveFloor = UInt(max(120_000, min(Int(minBps), Int(startBps) - 50_000)))
         videoConfig.videoMinBitRate = adaptiveFloor
         videoConfig.videoFrameRate = videoFps
         videoConfig.videoMaxKeyframeInterval = gopFrames
 
-        // LFLiveInputMaskAll (raw value 12): external audio + external video.
         let captureType = LFLiveCaptureTypeMask(rawValue: 12)!
         let session = LFLiveSession(
             audioConfiguration: audioConfig,
@@ -82,13 +72,11 @@ public class FlutterRTMPStreaming: NSObject, LFLiveSessionDelegate {
         )
         session?.delegate = self
         session?.showDebugInfo = true
-        // Fixed bitrate path: LFLive adaptive + VT keyframes caused uplink bursts; same chain works for Android/ffmpeg.
         session?.adaptiveBitrate = false
         session?.reconnectCount = 0
         session?.reconnectInterval = 1
         liveSession = session
-        lastVideoPtsMs = 0
-        lastAudioPtsMs = 0
+        resetStreamPts()
 
         emit([
             "event": "rtmp_debug_split",
@@ -112,39 +100,37 @@ public class FlutterRTMPStreaming: NSObject, LFLiveSessionDelegate {
     }
 
     @objc
+    public var unsentFrameCount: Int {
+        latestDebugInfo?.unSendCount ?? 0
+    }
+
+    /// Synchronous push on AVCapture callback thread — same pattern as LFLive internal capture.
+    @objc
     public func addVideoData(buffer: CMSampleBuffer) {
         guard isPublishing, !isPaused else { return }
         guard let imageBuffer = CMSampleBufferGetImageBuffer(buffer) else { return }
-        let rawMs = Self.millisFromSampleBufferPts(buffer)
-        // Explicit retain so buffer cannot be reclaimed by AVCapture pool
-        // before the async block runs the encoder. Released after pushVideo.
-        let retained = Unmanaged.passRetained(imageBuffer)
-        pushMediaQueue.async { [weak self] in
-            defer { retained.release() }
-            guard let self = self, self.isPublishing, !self.isPaused else { return }
-            let tsMs = self.nextMonotonicVideoPts(raw: rawMs)
-            RigattaWatchdogTickPushVideoEnter()
-            self.liveSession?.pushVideo(retained.takeUnretainedValue(), timeStampMs: tsMs)
-            RigattaWatchdogTickPushVideoExit()
-        }
+        let tsMs = nextStreamPtsMs(from: buffer, track: "V")
+        RigattaWatchdogTickPushVideoEnter()
+        liveSession?.pushVideo(imageBuffer, timeStampMs: tsMs)
+        RigattaWatchdogTickPushVideoExit()
     }
 
     @objc
     public func addAudioData(buffer: CMSampleBuffer) {
         guard isPublishing, !isPaused else { return }
         guard let pcmData = pcmDataFromSampleBuffer(buffer) else { return }
-        let rawMs = Self.millisFromSampleBufferPts(buffer)
-        pushMediaQueue.async { [weak self] in
-            guard let self = self, self.isPublishing, !self.isPaused else { return }
-            let tsMs = self.nextMonotonicAudioPts(raw: rawMs)
-            RigattaWatchdogTickPushAudioEnter()
-            self.liveSession?.pushAudio(pcmData, timeStampMs: tsMs)
-            RigattaWatchdogTickPushAudioExit()
-        }
+        let tsMs = nextStreamPtsMs(from: buffer, track: "A")
+        RigattaWatchdogTickPushAudioEnter()
+        liveSession?.pushAudio(pcmData, timeStampMs: tsMs)
+        RigattaWatchdogTickPushAudioExit()
     }
 
-    /// Presentation time in milliseconds (same master clock for audio + video from AVCapture).
-    /// Uses CMTimeConvertScale instead of `seconds * 1000` + UInt64 truncation to avoid systematic rounding loss at 30 fps.
+    private func resetStreamPts() {
+        ptsOriginMs = nil
+        lastStreamPtsMs = 0
+        avSkewLogCounter = 0
+    }
+
     private static func millisFromSampleBufferPts(_ sampleBuffer: CMSampleBuffer) -> UInt64 {
         let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
         if !CMTIME_IS_VALID(pts) || CMTIME_IS_INDEFINITE(pts) {
@@ -157,22 +143,22 @@ public class FlutterRTMPStreaming: NSObject, LFLiveSessionDelegate {
         return UInt64(msTime.value)
     }
 
-    private func nextMonotonicVideoPts(raw: UInt64) -> UInt64 {
-        if raw > lastVideoPtsMs {
-            lastVideoPtsMs = raw
-        } else {
-            lastVideoPtsMs += 1
+    /// Shared monotonic timeline for audio + video from CMSampleBuffer PTS (never drop one track only).
+    private func nextStreamPtsMs(from sampleBuffer: CMSampleBuffer, track: String) -> UInt64 {
+        let raw = Self.millisFromSampleBufferPts(sampleBuffer)
+        if ptsOriginMs == nil {
+            ptsOriginMs = raw
         }
-        return lastVideoPtsMs
-    }
-
-    private func nextMonotonicAudioPts(raw: UInt64) -> UInt64 {
-        if raw > lastAudioPtsMs {
-            lastAudioPtsMs = raw
-        } else {
-            lastAudioPtsMs += 1
+        var rel = raw - ptsOriginMs!
+        if rel <= lastStreamPtsMs {
+            rel = lastStreamPtsMs + 1
         }
-        return lastAudioPtsMs
+        lastStreamPtsMs = rel
+        avSkewLogCounter += 1
+        if avSkewLogCounter % 300 == 0 {
+            NSLog("[RIGATTA-LF] pts \(track) rel=\(rel) raw=\(raw) unsent=\(unsentFrameCount)")
+        }
+        return rel
     }
 
     private func pcmDataFromSampleBuffer(_ sampleBuffer: CMSampleBuffer) -> Data? {
@@ -286,8 +272,7 @@ public class FlutterRTMPStreaming: NSObject, LFLiveSessionDelegate {
         liveSession = nil
         isPublishing = false
         isPaused = false
-        lastVideoPtsMs = 0
-        lastAudioPtsMs = 0
+        resetStreamPts()
         latestDebugInfo = nil
         latestState = .ready
         activePublishUrl = ""
