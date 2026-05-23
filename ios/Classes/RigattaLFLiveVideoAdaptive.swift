@@ -4,7 +4,6 @@ import LFLiveKit
 
 /// Picks the best LFLive tier the active camera supports and aligns encode size + bitrates.
 enum RigattaLFLiveVideoAdaptive {
-    // Shared with RigattaLFLiveNative.swift in the same pod target.
     private static let preset720 = LFLiveVideoSessionPreset(rawValue: 2)!
     private static let preset540 = LFLiveVideoSessionPreset(rawValue: 1)!
     private static let preset360 = LFLiveVideoSessionPreset(rawValue: 0)!
