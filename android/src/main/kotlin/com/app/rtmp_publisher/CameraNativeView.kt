@@ -234,7 +234,7 @@ class CameraNativeView(
             )*/
 
         if (!rtmpCamera.isStreaming()) {
-            if (prepareEncoder(bitrate ?: streamingSize.videoBitRate)) {
+            if (prepareEncoder(lastStreamBitrate ?: streamingSize.videoBitRate)) {
                 rtmpCamera.startRecord(filePath)
             }
         } else {
