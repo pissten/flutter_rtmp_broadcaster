@@ -63,6 +63,7 @@ public final class RigattaLFLiveNative: NSObject, LFLiveSessionDelegate, Flutter
     private var isLandscape = false
     private var activeStreamUrl: String?
     private var lastStreamBitrate = 0
+    private var orientationObserver: NSObjectProtocol?
 
     private override init() {
         super.init()
@@ -104,26 +105,19 @@ public final class RigattaLFLiveNative: NSObject, LFLiveSessionDelegate, Flutter
     public func initialize(enableAudio: Bool, useBackCamera: Bool) {
         self.enableAudio = enableAudio
         self.useBackCamera = useBackCamera
-        isLandscape = RigattaLFLiveVideoAdaptive.isLandscapeOrientation(
-            currentInterfaceOrientation()
-        )
+        let layout = resolvedCaptureLayout()
+        isLandscape = layout.landscape
+        startDeviceOrientationMonitoring()
         rebuildCaptureSession(resumeStreaming: false)
     }
 
     @objc(updateStreamOrientation:)
     public func updateStreamOrientation(_ landscape: Bool) {
-        guard landscape != isLandscape else { return }
-        isLandscape = landscape
-        let resume = isStreaming
-        NSLog(
-            "[RIGATTA-LF-NATIVE] orientation → %@ (resumeStream=%@)",
-            landscape ? "landscape" : "portrait",
-            resume ? "yes" : "no"
-        )
-        rebuildCaptureSession(resumeStreaming: resume)
+        applyCaptureLayout(landscape: landscape, resumeStreaming: isStreaming)
     }
 
     public func dispose() {
+        stopDeviceOrientationMonitoring()
         stopStreaming()
         session?.running = false
         session?.delegate = nil
@@ -134,6 +128,71 @@ public final class RigattaLFLiveNative: NSObject, LFLiveSessionDelegate, Flutter
         activeStreamUrl = nil
         lastStreamBitrate = 0
         NSLog("[RIGATTA-LF-NATIVE] dispose")
+    }
+
+    private func startDeviceOrientationMonitoring() {
+        stopDeviceOrientationMonitoring()
+        UIDevice.current.beginGeneratingDeviceOrientationNotifications()
+        orientationObserver = NotificationCenter.default.addObserver(
+            forName: UIDevice.orientationDidChangeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.handleDeviceOrientationChanged()
+        }
+    }
+
+    private func stopDeviceOrientationMonitoring() {
+        if let orientationObserver {
+            NotificationCenter.default.removeObserver(orientationObserver)
+            self.orientationObserver = nil
+        }
+        UIDevice.current.endGeneratingDeviceOrientationNotifications()
+    }
+
+    private func handleDeviceOrientationChanged() {
+        let layout = resolvedCaptureLayout()
+        applyCaptureLayout(landscape: layout.landscape, resumeStreaming: isStreaming)
+    }
+
+    private func applyCaptureLayout(landscape: Bool, resumeStreaming: Bool) {
+        guard landscape != isLandscape else { return }
+        isLandscape = landscape
+        NSLog(
+            "[RIGATTA-LF-NATIVE] orientation → %@ (resumeStream=%@)",
+            landscape ? "landscape" : "portrait",
+            resumeStreaming ? "yes" : "no"
+        )
+        rebuildCaptureSession(resumeStreaming: resumeStreaming)
+    }
+
+    private func resolvedCaptureLayout() -> (landscape: Bool, output: UIInterfaceOrientation) {
+        let device = UIDevice.current.orientation
+        switch device {
+        case .landscapeLeft, .landscapeRight:
+            let landscape = true
+            let output = RigattaLFLiveVideoAdaptive.lfliveOutputOrientation(
+                deviceOrientation: device,
+                landscapeEncode: landscape
+            )
+            return (landscape, output)
+        case .portrait, .portraitUpsideDown:
+            return (
+                false,
+                RigattaLFLiveVideoAdaptive.lfliveOutputOrientation(
+                    deviceOrientation: device,
+                    landscapeEncode: false
+                )
+            )
+        default:
+            let iface = currentInterfaceOrientation()
+            let landscape = RigattaLFLiveVideoAdaptive.isLandscapeOrientation(iface)
+            let output = RigattaLFLiveVideoAdaptive.lfliveOutputOrientation(
+                interfaceOrientation: iface,
+                landscapeEncode: landscape
+            )
+            return (landscape, output)
+        }
     }
 
     private func rebuildCaptureSession(resumeStreaming: Bool) {
@@ -152,11 +211,10 @@ public final class RigattaLFLiveNative: NSObject, LFLiveSessionDelegate, Flutter
             return
         }
 
-        let outputOrientation = isLandscape ? currentInterfaceOrientation() : UIInterfaceOrientation.portrait
         guard let videoConfig = RigattaLFLiveVideoAdaptive.makeConfiguration(
             useBackCamera: useBackCamera,
             landscape: isLandscape,
-            outputOrientation: outputOrientation
+            outputOrientation: outputOrientationForCurrentLayout()
         ) else {
             NSLog("[RIGATTA-LF-NATIVE] video configuration failed")
             return
@@ -206,6 +264,23 @@ public final class RigattaLFLiveNative: NSObject, LFLiveSessionDelegate, Flutter
             .first(where: { $0.activationState == .foregroundActive })
         {
             return scene.interfaceOrientation
+        }
+        return .portrait
+    }
+
+    private func outputOrientationForCurrentLayout() -> UIInterfaceOrientation {
+        if isLandscape {
+            return RigattaLFLiveVideoAdaptive.lfliveOutputOrientation(
+                interfaceOrientation: currentInterfaceOrientation(),
+                landscapeEncode: true
+            )
+        }
+        let device = UIDevice.current.orientation
+        if device == .portrait || device == .portraitUpsideDown {
+            return RigattaLFLiveVideoAdaptive.lfliveOutputOrientation(
+                deviceOrientation: device,
+                landscapeEncode: false
+            )
         }
         return .portrait
     }

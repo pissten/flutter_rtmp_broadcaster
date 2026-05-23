@@ -34,6 +34,52 @@ enum RigattaLFLiveVideoAdaptive {
         orientation == .landscapeLeft || orientation == .landscapeRight
     }
 
+    static func isLandscape(deviceOrientation: UIDeviceOrientation) -> Bool {
+        deviceOrientation == .landscapeLeft || deviceOrientation == .landscapeRight
+    }
+
+    /// LFLive/GPUImage expects inverted landscape vs interface (see LFVideoCapture statusBarChanged).
+    static func lfliveOutputOrientation(
+        deviceOrientation: UIDeviceOrientation,
+        landscapeEncode: Bool
+    ) -> UIInterfaceOrientation {
+        if landscapeEncode {
+            switch deviceOrientation {
+            case .landscapeLeft:
+                return .landscapeRight
+            case .landscapeRight:
+                return .landscapeLeft
+            default:
+                return .landscapeRight
+            }
+        }
+        switch deviceOrientation {
+        case .portrait:
+            return .portrait
+        case .portraitUpsideDown:
+            return .portraitUpsideDown
+        default:
+            return .portrait
+        }
+    }
+
+    static func lfliveOutputOrientation(
+        interfaceOrientation: UIInterfaceOrientation,
+        landscapeEncode: Bool
+    ) -> UIInterfaceOrientation {
+        if landscapeEncode {
+            switch interfaceOrientation {
+            case .landscapeLeft:
+                return .landscapeRight
+            case .landscapeRight:
+                return .landscapeLeft
+            default:
+                return .landscapeRight
+            }
+        }
+        return .portrait
+    }
+
     /// Max stream bitrate when Flutter passes 0 (use tier defaults).
     static func defaultStreamCeilingBps(for config: LFLiveVideoConfiguration) -> UInt {
         UInt(config.videoMaxBitRate)
