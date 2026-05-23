@@ -65,11 +65,8 @@ public final class RigattaLFLiveNative: NSObject, LFLiveSessionDelegate, Flutter
     private var activeStreamUrl: String?
     private var lastStreamBitrate = 0
     private var orientationObserver: NSObjectProtocol?
-    /// Last encode aspect applied (portrait vs landscape). Used to detect RTMP republish need.
-    private var lastAppliedEncodeLandscape: Bool?
-    /// Suppress rtmp_stopped while republishing after portrait ↔ landscape.
-    private var isRtmpLayoutRepublish = false
-    private var layoutRepublishWorkItem: DispatchWorkItem?
+    /// Encode aspect locked when stream starts — rotation only updates preview/GPU, no RTMP reconnect.
+    private var lockedEncodeLandscapeForSession: Bool?
 
     private override init() {
         super.init()
@@ -128,7 +125,6 @@ public final class RigattaLFLiveNative: NSObject, LFLiveSessionDelegate, Flutter
     }
 
     public func dispose() {
-        layoutRepublishWorkItem?.cancel()
         stopDeviceOrientationMonitoring()
         stopStreaming()
         session?.running = false
@@ -208,7 +204,7 @@ public final class RigattaLFLiveNative: NSObject, LFLiveSessionDelegate, Flutter
         }
 
         liveSession.delegate = self
-        liveSession.adaptiveBitrate = false
+        liveSession.adaptiveBitrate = true
         liveSession.reconnectCount = 0
         liveSession.reconnectInterval = 1
         liveSession.captureDevicePosition =
@@ -261,20 +257,19 @@ public final class RigattaLFLiveNative: NSObject, LFLiveSessionDelegate, Flutter
         )
     }
 
-    /// Hot-swap orientation + encode size; schedule RTMP republish when aspect changes during live.
+    /// Hot-swap orientation; encode dimensions stay locked for the whole RTMP session.
     private func applyCaptureLayoutForDevice() {
         guard let videoConfig = videoConfiguration else { return }
 
-        let previousEncodeLandscape = lastAppliedEncodeLandscape
+        let encodeLandscape = lockedEncodeLandscapeForSession ?? isPreviewLandscape
         let orientation = resolvedLfliveOrientation()
         let encodeSize = RigattaLFLiveVideoAdaptive.encodeSize(
             for: videoConfig.sessionPreset,
-            landscape: isPreviewLandscape
+            landscape: encodeLandscape
         )
 
         videoConfig.outputImageOrientation = orientation
         videoConfig.videoSize = encodeSize
-        lastAppliedEncodeLandscape = isPreviewLandscape
 
         guard let session else { return }
 
@@ -307,29 +302,12 @@ public final class RigattaLFLiveNative: NSObject, LFLiveSessionDelegate, Flutter
 
         NSLog(
             "[RIGATTA-LF-NATIVE] capture layout → %@ size=%.0fx%.0f orientation=%ld stream=%@",
-            isPreviewLandscape ? "landscape" : "portrait",
+            encodeLandscape ? "landscape" : "portrait",
             encodeSize.width,
             encodeSize.height,
             orientation.rawValue,
             isStreaming ? "live" : "idle"
         )
-
-        if isStreaming,
-           let previousEncodeLandscape,
-           previousEncodeLandscape != isPreviewLandscape
-        {
-            scheduleRtmpRepublishForLayoutChange()
-        }
-    }
-
-    /// Mid-stream dimension change needs a clean RTMP publish (HLS copy cannot mux mixed SPS).
-    private func scheduleRtmpRepublishForLayoutChange() {
-        layoutRepublishWorkItem?.cancel()
-        let work = DispatchWorkItem { [weak self] in
-            self?.republishRtmpForLayoutChange()
-        }
-        layoutRepublishWorkItem = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.2, execute: work)
     }
 
     private func applyStreamBitrates(bitrate: Int, to videoConfig: LFLiveVideoConfiguration) {
@@ -338,8 +316,8 @@ public final class RigattaLFLiveNative: NSObject, LFLiveSessionDelegate, Flutter
         let ceilingBps = min(requestedCeiling, max(tierCeiling, UInt(Double(tierCeiling) * 1.15)))
         let startBps = UInt(
             max(
-                200_000,
-                min(Int(Double(ceilingBps) * 0.35), Int(ceilingBps))
+                400_000,
+                min(Int(Double(ceilingBps) * 0.55), Int(ceilingBps))
             )
         )
         let minBps = UInt(
@@ -351,41 +329,6 @@ public final class RigattaLFLiveNative: NSObject, LFLiveSessionDelegate, Flutter
         videoConfig.videoBitRate = startBps
         videoConfig.videoMaxBitRate = ceilingBps
         videoConfig.videoMinBitRate = UInt(max(120_000, min(Int(minBps), Int(startBps) - 50_000)))
-    }
-
-    private func clearRtmpSendBuffer(on session: LFLiveSession) {
-        guard let socket = session.value(forKey: "socket") as? NSObject else { return }
-        if let buffer = socket.value(forKey: "buffer") as? NSObject,
-           buffer.responds(to: Selector(("removeAllObject")))
-        {
-            buffer.perform(Selector(("removeAllObject")))
-        }
-        socket.setValue(false, forKey: "sendVideoHead")
-        socket.setValue(false, forKey: "sendAudioHead")
-    }
-
-    /// Fast stop/start publish with flushed buffer — avoids scrambled H.264 on the server.
-    private func republishRtmpForLayoutChange() {
-        guard isStreaming, !isRtmpLayoutRepublish, let session, let url = activeStreamUrl,
-              let videoConfig = videoConfiguration
-        else { return }
-
-        isRtmpLayoutRepublish = true
-        clearRtmpSendBuffer(on: session)
-        session.stopLive()
-        session.setValue(nil, forKey: "videoEncoder")
-        applyStreamBitrates(bitrate: lastStreamBitrate, to: videoConfig)
-
-        let stream = LFLiveStreamInfo()
-        stream.url = url
-        session.startLive(stream)
-
-        NSLog(
-            "[RIGATTA-LF-NATIVE] republish RTMP → %.0fx%.0f (%@)",
-            videoConfig.videoSize.width,
-            videoConfig.videoSize.height,
-            isPreviewLandscape ? "landscape" : "portrait"
-        )
     }
 
     // MARK: Streaming
@@ -410,14 +353,15 @@ public final class RigattaLFLiveNative: NSObject, LFLiveSessionDelegate, Flutter
         stream.url = normalizeUrlForLFLive(url)
         activeStreamUrl = stream.url
         lastStreamBitrate = bitrate
-        lastAppliedEncodeLandscape = isPreviewLandscape
+        lockedEncodeLandscapeForSession = isPreviewLandscape
         session.startLive(stream)
         isStreaming = true
 
         NSLog(
-            "[RIGATTA-LF-NATIVE] startStreaming url=\(stream.url ?? "") size=%.0fx%.0f start=\(videoConfig.videoBitRate) max=\(videoConfig.videoMaxBitRate)",
+            "[RIGATTA-LF-NATIVE] startStreaming url=\(stream.url ?? "") size=%.0fx%.0f locked=%@ start=\(videoConfig.videoBitRate) max=\(videoConfig.videoMaxBitRate)",
             videoConfig.videoSize.width,
-            videoConfig.videoSize.height
+            videoConfig.videoSize.height,
+            isPreviewLandscape ? "landscape" : "portrait"
         )
         emit([
             "event": "rtmp_status",
@@ -433,7 +377,7 @@ public final class RigattaLFLiveNative: NSObject, LFLiveSessionDelegate, Flutter
         session.running = true
         isStreaming = false
         activeStreamUrl = nil
-        lastAppliedEncodeLandscape = nil
+        lockedEncodeLandscapeForSession = nil
         NSLog("[RIGATTA-LF-NATIVE] stopStreaming")
         emit(["event": "rtmp_stopped", "errorDescription": "rtmp stopped"])
     }
@@ -468,17 +412,12 @@ public final class RigattaLFLiveNative: NSObject, LFLiveSessionDelegate, Flutter
         case .pending:
             emitStatus(code: "NetConnection.Connect.Pending", level: "status", description: "")
         case .start:
-            isRtmpLayoutRepublish = false
             emitStatus(code: "NetStream.Publish.Start", level: "status", description: "")
             emit(["event": "rtmp_connected", "errorDescription": ""])
         case .stop:
-            if isRtmpLayoutRepublish {
-                break
-            }
             isStreaming = false
             emit(["event": "rtmp_stopped", "errorDescription": "rtmp stopped"])
         case .error:
-            isRtmpLayoutRepublish = false
             isStreaming = false
             emitStatus(code: "NetConnection.Connect.Failed", level: "error", description: "LFLive state error")
             emit(["event": "rtmp_stream_error", "errorDescription": "LFLive state error"])

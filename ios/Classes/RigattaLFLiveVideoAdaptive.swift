@@ -154,17 +154,18 @@ enum RigattaLFLiveVideoAdaptive {
     private static func applyBitrates(for preset: LFLiveVideoSessionPreset, to config: LFLiveVideoConfiguration) {
         switch preset.rawValue {
         case 2:
-            config.videoBitRate = 1_200_000
-            config.videoMaxBitRate = 1_500_000
-            config.videoMinBitRate = 500_000
+            // Higher ceiling helps motion on water (boat shake).
+            config.videoBitRate = 2_000_000
+            config.videoMaxBitRate = 2_500_000
+            config.videoMinBitRate = 900_000
         case 1:
-            config.videoBitRate = 800_000
-            config.videoMaxBitRate = 1_000_000
-            config.videoMinBitRate = 400_000
+            config.videoBitRate = 1_200_000
+            config.videoMaxBitRate = 1_600_000
+            config.videoMinBitRate = 600_000
         default:
-            config.videoBitRate = 800_000
-            config.videoMaxBitRate = 900_000
-            config.videoMinBitRate = 300_000
+            config.videoBitRate = 900_000
+            config.videoMaxBitRate = 1_200_000
+            config.videoMinBitRate = 400_000
         }
     }
 }
