@@ -15,8 +15,8 @@ A new flutter plugin project.
   s.source           = { :path => '.' }
   s.source_files = 'Classes/**/*'
   s.dependency 'Flutter'
-  # Rigatta-patched LFLiveKit (see Vendor/LFLiveKit + scripts/apply_lflive_rigatta_patches.rb)
-  s.dependency 'LFLiveKit', :path => 'Vendor/LFLiveKit'
+  # Rigatta-patched LFLiveKit resolved via ios/Podfile :path (CocoaPods plugin rule).
+  s.dependency 'LFLiveKit'
   s.platform = :ios, '15.0'
 
   # Flutter.framework does not contain a i386 slice. Only x86_64 simulators are supported.
