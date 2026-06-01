@@ -40,26 +40,27 @@ public class FlutterRTMPStreaming: NSObject, LFLiveSessionDelegate {
         // (~8 frames) → pushVideo blocks permanently after ~8 frames.
         let effectiveWidth = width > 0 ? width : 480
         let effectiveHeight = height > 0 ? height : 720
-        // Ceiling from Dart; cap uplink for mobile RTMP so downstream TCP (go2rtc/MSE) does not build multi‑minute delay.
+        // Ceiling from Dart (streaming_screen: 1000*1024). Avoid hard 768k cap — starved uplink + long GOP
+        // made MSE buffer grow; profile aligned with May-2026 "good" field tests (GOP 30, ~1 Mbps).
         let requestedCeiling = bitrate > 0 ? bitrate : 1_000_000
-        let ceilingBps = UInt(min(requestedCeiling, 768_000))
+        let ceilingBps = UInt(min(requestedCeiling, 1_024_000))
         let startBps = UInt(
             max(
-                200_000,
-                min(Int(Double(ceilingBps) * 0.35), Int(ceilingBps))
+                280_000,
+                min(Int(Double(ceilingBps) * 0.45), Int(ceilingBps))
             )
         )
         let minBps = UInt(
             max(
-                120_000,
-                min(Int(Double(ceilingBps) * 0.22), Int(startBps) - 20_000)
+                180_000,
+                min(Int(Double(ceilingBps) * 0.28), Int(startBps) - 40_000)
             )
         )
         let videoFps: UInt = 30
-        // ~2 s GOP at 30 fps: fewer IDR bursts than 1 s GOP (less uplink jitter → less viewer buffer growth).
-        let gopFrames: UInt = 60
+        // ~1 s GOP @ 30 fps — faster recovery for MSE/go2rtc than 2 s (gop 60).
+        let gopFrames: UInt = 30
         NSLog(
-            "[RIGATTA-LF] open size=\(effectiveWidth)x\(effectiveHeight) start=\(startBps) max=\(ceilingBps) min=\(minBps) adaptive=OFF fps=\(videoFps) gop=\(gopFrames)"
+            "[RIGATTA-LF] open size=\(effectiveWidth)x\(effectiveHeight) start=\(startBps) max=\(ceilingBps) min=\(minBps) adaptive=ON fps=\(videoFps) gop=\(gopFrames)"
         )
 
         let audioConfig = LFLiveAudioConfiguration.defaultConfiguration(for: LFLiveAudioQuality.high)
@@ -82,8 +83,7 @@ public class FlutterRTMPStreaming: NSObject, LFLiveSessionDelegate {
         )
         session?.delegate = self
         session?.showDebugInfo = true
-        // Fixed bitrate path: LFLive adaptive + VT keyframes caused uplink bursts; same chain works for Android/ffmpeg.
-        session?.adaptiveBitrate = false
+        session?.adaptiveBitrate = true
         session?.reconnectCount = 0
         session?.reconnectInterval = 1
         liveSession = session
@@ -157,11 +157,16 @@ public class FlutterRTMPStreaming: NSObject, LFLiveSessionDelegate {
         return UInt64(msTime.value)
     }
 
+    /// When capture PTS stalls or duplicates, advance by ~one frame (not 1 ms) so RTMP timeline
+    /// stays near real-time — +1 ms/frame was a likely cause of slow MSE buffer growth.
+    private static let videoFrameStepMs: UInt64 = 34
+    private static let audioFrameStepMs: UInt64 = 23
+
     private func nextMonotonicVideoPts(raw: UInt64) -> UInt64 {
         if raw > lastVideoPtsMs {
             lastVideoPtsMs = raw
         } else {
-            lastVideoPtsMs += 1
+            lastVideoPtsMs += Self.videoFrameStepMs
         }
         return lastVideoPtsMs
     }
@@ -170,7 +175,7 @@ public class FlutterRTMPStreaming: NSObject, LFLiveSessionDelegate {
         if raw > lastAudioPtsMs {
             lastAudioPtsMs = raw
         } else {
-            lastAudioPtsMs += 1
+            lastAudioPtsMs += Self.audioFrameStepMs
         }
         return lastAudioPtsMs
     }
