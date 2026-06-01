@@ -13,11 +13,9 @@ A new flutter plugin project.
   s.license          = { :file => '../LICENSE' }
   s.author           = { 'WhelkSoft' => 'pinkfish@gmail.com' }
   s.source           = { :path => '.' }
-  s.source_files = 'Classes/**/*'
+  s.source_files = 'rtmp_broadcaster/Classes/**/*.{h,m}'
   s.dependency 'Flutter'
-  # iOS RTMP (HaishinKit spike on rigatta-haishinkit-ios). Android uses Gradle only.
-  # 1.0.x API (appendSampleBuffer) — 1.7.x broke settings API; spike uses proven 1.0 line.
-  s.dependency 'HaishinKit', '~> 1.0.13'
+  # HaishinKit via SwiftPM: ios/rtmp_broadcaster/Package.swift (not CocoaPods).
   s.platform = :ios, '15.0'
 
   # Flutter.framework does not contain a i386 slice. Only x86_64 simulators are supported.
